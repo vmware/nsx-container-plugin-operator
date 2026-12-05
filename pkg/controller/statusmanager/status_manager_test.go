@@ -9,12 +9,16 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
-	v1helpers "github.com/vmware/nsx-container-plugin-operator/pkg/util/k8s"
+	operatorv1 "github.com/vmware/nsx-container-plugin-operator/pkg/apis/operator/v1"
 	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/sharedinfo"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/nondisruptcert"
+	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
+	v1helpers "github.com/vmware/nsx-container-plugin-operator/pkg/util/k8s"
 
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -1039,5 +1043,69 @@ func setLastPodState(t *testing.T, client client.Client, name string, ps podStat
 	err = client.Update(context.Background(), co)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSetNDCStatus(t *testing.T) {
+	ctx := context.Background()
+	s := scheme.Scheme
+	if err := operatorv1.SchemeBuilder.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, reason                string
+		publishReadyFirst, recovery bool
+		want                        configv1.ConditionStatus
+	}{
+		{"ready", "Ready", false, false, configv1.ConditionTrue},
+		{"recoverable failure", "SourceMissing", false, true, configv1.ConditionFalse},
+		{"pending", "PropagationPending", false, false, configv1.ConditionFalse},
+		{"disabled on fresh install", "Disabled", false, false, ""},
+		{"disabled after ready", "Disabled", true, false, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			namespace := "operator-namespace"
+			unrelated := []configv1.ClusterOperatorStatusCondition{
+				{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue, Reason: "Available"},
+				{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse, Reason: "AsExpected"},
+				{Type: configv1.OperatorProgressing, Status: configv1.ConditionFalse, Reason: "AsExpected"},
+			}
+			co := &configv1.ClusterOperator{ObjectMeta: metav1.ObjectMeta{Name: "testing"}}
+			co.Status.Conditions = append(co.Status.Conditions, unrelated...)
+			install := &operatorv1.NcpInstall{ObjectMeta: metav1.ObjectMeta{
+				Name: operatortypes.NcpInstallCRDName, Namespace: namespace,
+			}}
+			install.Status.Conditions = append(install.Status.Conditions, unrelated...)
+			kube := fake.NewClientBuilder().WithScheme(s).WithObjects(co, install).
+				WithStatusSubresource(co, install).Build()
+			status := New(kube, &FakeRESTMapper{}, co.Name, "1.2.3", namespace,
+				&sharedinfo.SharedInfo{AdaptorName: "openshift4"})
+			if test.publishReadyFirst {
+				status.SetNDCStatus(nondisruptcert.Status{Reason: "Ready"})
+			}
+			status.SetNDCStatus(nondisruptcert.Status{Reason: test.reason, RecoveryRequired: test.recovery})
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(co), co); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(install), install); err != nil {
+				t.Fatal(err)
+			}
+			for _, conditions := range [][]configv1.ClusterOperatorStatusCondition{co.Status.Conditions, install.Status.Conditions} {
+				if !conditionsInclude(conditions, unrelated) {
+					t.Fatalf("unrelated conditions changed: %+v", conditions)
+				}
+				ndc := v1helpers.FindStatusCondition(conditions, ndcCondition)
+				if test.want == "" {
+					if ndc != nil {
+						t.Fatalf("disabled feature still has a condition: %+v", ndc)
+					}
+					continue
+				}
+				if ndc == nil || ndc.Status != test.want || ndc.Reason != test.reason ||
+					strings.Contains(ndc.Message, "Restore independently verified tls.ca") != test.recovery {
+					t.Fatalf("unexpected rotation condition: %+v", ndc)
+				}
+			}
+		})
 	}
 }

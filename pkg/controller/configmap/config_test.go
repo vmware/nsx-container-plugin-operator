@@ -5,6 +5,7 @@ package configmap
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -702,4 +703,67 @@ func TestNilConfigMapData(t *testing.T) {
 	assert.False(t, optionInConfigMap(nil, "coe", "cluster"))
 	assert.Equal(t, "", getOptionInConfigMap(&corev1.ConfigMap{Data: nil}, "coe", "cluster"))
 	assert.Equal(t, "", getOptionInConfigMap(nil, "coe", "cluster"))
+}
+
+func TestConfigureTrustReload(t *testing.T) {
+	const knownImage = "registry.example/ncp@sha256:5ca787032f6ce20ecbd425643e82259e059d91798cffe672ce9a9f7bdaca4e64"
+	t.Setenv("NDC_RELOAD_NCP_IMAGES", knownImage)
+	for _, test := range []struct {
+		name, mode, image      string
+		wantLive, wantRejected bool
+	}{
+		{"certified auto", "auto", knownImage, true, false},
+		{"unknown auto", "auto", "nsx-ncp:latest", false, false},
+		{"unknown forced", "reload", "nsx-ncp:latest", false, true},
+		{"certified rollout", "rollout", knownImage, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(operatortypes.NcpImageEnv, test.image)
+			data := "[operator]\nndc_enabled=true\nndc_ncp_reload_mode=" + test.mode + "\n[nsx_v3]\ntrust_reload_enabled=true\n"
+			configMap := &corev1.ConfigMap{Data: map[string]string{operatortypes.ConfigMapDataKey: data}}
+			source := &corev1.Secret{Data: map[string][]byte{"tls.ca": []byte("current trust")}}
+			enabled, live, rejected, err := configureTrustReload(configMap, source)
+			assert.NoError(t, err)
+			assert.True(t, enabled)
+			assert.Equal(t, test.wantLive, live)
+			assert.Equal(t, test.wantRejected, rejected)
+			assert.Equal(t, test.wantLive, optionInConfigMap(configMap, "nsx_v3", "trust_reload_enabled"))
+		})
+	}
+}
+
+func TestNDCConfigValidation(t *testing.T) {
+	const base = "[coe]\ncluster=cluster\n[nsx_v3]\nnsx_api_managers=manager.example\ntier0_gateway=t0\n[nsx_node_agent]\nmtu=1500\n[operator]\n"
+	for _, test := range []struct {
+		name, options, invalidOption string
+	}{
+		{"disabled ignores other options", "ndc_enabled=false\nndc_poll_interval=5m\nndc_ncp_reload_mode=bad", ""},
+		{"invalid switch", "ndc_enabled=bad", "ndc_enabled"},
+		{"invalid interval", "ndc_enabled=true\nndc_poll_interval=5m", "ndc_poll_interval"},
+		{"invalid reload mode", "ndc_enabled=true\nndc_ncp_reload_mode=bad", "ndc_ncp_reload_mode"},
+		{"minimum interval", "ndc_enabled=true\nndc_poll_interval=1", ""},
+		{"maximum interval", "ndc_enabled=true\nndc_poll_interval=86400", ""},
+		{"above maximum interval", "ndc_enabled=true\nndc_poll_interval=86401", "ndc_poll_interval"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			configMap := &corev1.ConfigMap{Data: map[string]string{operatortypes.ConfigMapDataKey: base + test.options}}
+			errs := (&ConfigMapOc{}).validateConfigMap(configMap)
+			if test.invalidOption != "" {
+				if assert.Len(t, errs, 1) {
+					assert.ErrorContains(t, errs[0], test.invalidOption)
+				}
+				return
+			}
+			assert.Empty(t, errs)
+			if test.name == "disabled ignores other options" {
+				configMap.Data[operatortypes.ConfigMapDataKey] = strings.Replace(base+test.options, "[nsx_v3]\n", "[nsx_v3]\ntrust_reload_enabled=true\n", 1)
+				enabled, live, rejected, err := configureTrustReload(configMap, nil)
+				assert.NoError(t, err)
+				assert.False(t, enabled)
+				assert.False(t, live)
+				assert.False(t, rejected)
+				assert.False(t, optionInConfigMap(configMap, "nsx_v3", "trust_reload_enabled"))
+			}
+		})
+	}
 }

@@ -64,9 +64,6 @@ func main() {
 		Metrics: metricsserver.Options{
 			BindAddress: metricsBindAddr,
 		},
-		LeaderElection:          false,
-		LeaderElectionID:        "nsx-ncp-operator-lock",
-		LeaderElectionNamespace: namespace,
 	}
 
 	mgr, err := manager.New(ctrl.GetConfigOrDie(), options)

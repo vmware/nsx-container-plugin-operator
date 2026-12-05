@@ -19,9 +19,10 @@ import (
 	"gopkg.in/ini.v1"
 
 	configv1 "github.com/openshift/api/config/v1"
-	"github.com/vmware/nsx-container-plugin-operator/pkg/util/render"
 	"github.com/pkg/errors"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/nondisruptcert"
 	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/util/render"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -168,11 +169,13 @@ func (adaptor *ConfigMapOc) validateConfigMap(configmap *corev1.ConfigMap) []err
 		configmap.Data = make(map[string]string)
 	}
 	data := &configmap.Data
-	cfg, err := ini.Load([]byte((*data)[operatortypes.ConfigMapDataKey]))
+	cfg, err := ini.LoadSources(ini.LoadOptions{SpaceBeforeInlineComment: true}, []byte((*data)[operatortypes.ConfigMapDataKey]))
 	if err != nil {
 		errs = append(errs, errors.Wrapf(err, "failed to load ConfigMap"))
 		return errs
 	}
+	_, err = nondisruptcert.ReadOptions(cfg)
+	appendErrorIfNotNil(&errs, err)
 	appendErrorIfNotNil(&errs, validateConfig(cfg, "coe", "cluster"))
 	appendErrorIfNotNil(&errs, validateConfig(cfg, "nsx_v3", "nsx_api_managers"))
 	if cfg.Section("coe").Key("enable_snat").Value() == "True" {
@@ -919,4 +922,28 @@ func FillLbCertCfg(configmap *corev1.ConfigMap, lbSecret *corev1.Secret) error {
 		return errors.Errorf("failed to fill lb certification configuration: %q", errs)
 	}
 	return nil
+}
+
+// configureTrustReload sets the NCP option only for a certified image. The
+// release manifest can provide its tested, immutable image references.
+func configureTrustReload(configMap *corev1.ConfigMap, source *corev1.Secret) (enabled, live, rejected bool, err error) {
+	config, err := ini.LoadSources(ini.LoadOptions{SpaceBeforeInlineComment: true}, []byte(configMap.Data[operatortypes.ConfigMapDataKey]))
+	if err != nil {
+		return false, false, false, err
+	}
+	options, err := nondisruptcert.ReadOptions(config)
+	if err != nil {
+		return false, false, false, err
+	}
+	nsx := config.Section("nsx_v3")
+	nsx.DeleteKey("trust_reload_enabled")
+	enabled = options.Enabled && !(nsx.HasKey("insecure") && nsx.Key("insecure").MustBool(false))
+	reload, forcedFallback := nondisruptcert.NCPReloadMode(options.ReloadMode)
+	rejected = enabled && forcedFallback
+	live = enabled && reload && source != nil && len(source.Data[nondisruptcert.TrustKey]) > 0
+	if live {
+		nsx.Key("trust_reload_enabled").SetValue("true")
+	}
+	configMap.Data[operatortypes.ConfigMapDataKey], err = iniWriteToString(config)
+	return enabled, live, rejected, err
 }

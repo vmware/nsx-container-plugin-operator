@@ -1,6 +1,8 @@
 package k8s
 
 import (
+	"slices"
+
 	configv1 "github.com/openshift/api/config/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
@@ -36,6 +38,15 @@ func FindStatusCondition(conditions []configv1.ClusterOperatorStatusCondition, c
 	}
 
 	return nil
+}
+
+// RemoveStatusCondition removes the specified condition and reports a change.
+func RemoveStatusCondition(conditions *[]configv1.ClusterOperatorStatusCondition, conditionType configv1.ClusterStatusConditionType) bool {
+	before := len(*conditions)
+	*conditions = slices.DeleteFunc(*conditions, func(condition configv1.ClusterOperatorStatusCondition) bool {
+		return condition.Type == conditionType
+	})
+	return len(*conditions) != before
 }
 
 // IsStatusConditionFalse returns true when the conditionType is present and set to `configv1.ConditionFalse`
